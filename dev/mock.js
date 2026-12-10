@@ -22,7 +22,8 @@
     await load('seed.js');
     const code = await fetch('Code.gs', { cache: 'no-store' }).then(r => r.text());
     const params = new URLSearchParams(location.search);
-    if (params.has('reset')) { localStorage.removeItem(KEY); localStorage.removeItem('hp.token'); }
+    if (params.has('reset')) { localStorage.removeItem(KEY); localStorage.removeItem('hp.token'); localStorage.removeItem('hp.cache'); }
+    const slow = params.has('slow');   // ?slow: pretend a slow connection (4 s per call)
 
     const fakes = window.HPFakes.makeFakes({
       source: window.HP_SAMPLE_SOURCE,
@@ -42,7 +43,7 @@
           const res = server.api(JSON.parse(JSON.stringify(req)));
           fakes.persist();
           resolve(JSON.parse(JSON.stringify(res)));
-        }, 200 + Math.random() * 300));
+        }, slow ? 4000 : 200 + Math.random() * 300));
       },
     };
   })();

@@ -66,6 +66,7 @@ function doPost(e) {
 }
 
 function api(req) {
+  resetRequestCache_();
   try {
     req = req || {};
     const action = ACTIONS[req.action];
@@ -1165,6 +1166,7 @@ function setupReminders() {
     ScriptApp.newTrigger(fn).timeBased().onWeekDay(ScriptApp.WeekDay[handlers[fn]]).atHour(17).nearMinute(0).everyWeeks(1).create();
   });
   vapidPublicKey_();
+  CacheService.getScriptCache().remove('remindersOn');
   Logger.log('Reminders are on: Wednesday, Thursday, Saturday and Sunday around 5 pm (' + Session.getScriptTimeZone() + ').');
 }
 
@@ -1174,8 +1176,14 @@ function notifySaturday() { sendReminders_('sat', 0); }
 function notifySunday() { sendReminders_('sat', -1); }
 
 function remindersOn_() {
+  // Listing the triggers is slow, so the answer is kept 6 hours (setupReminders clears it).
+  const cache = CacheService.getScriptCache();
+  const hit = cache.get('remindersOn');
+  if (hit) return hit === '1';
   try {
-    return ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'notifyWednesday');
+    const on = ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'notifyWednesday');
+    cache.put('remindersOn', on ? '1' : '0', 21600);
+    return on;
   } catch (err) {
     return null;
   }
@@ -1466,7 +1474,26 @@ function cleanPin_(pin) {
 
 // ---------------------------------------------------------------- storage
 
+// Speed: within one request the database file is opened once and each table is read
+// once (a copy is kept until that table is written, or until the lock is taken).
+let ss_ = null;
+let sheets_ = {};
+let headerChecked_ = {};
+let tableMemo_ = {};
+function resetRequestCache_() {
+  ss_ = null;
+  sheets_ = {};
+  headerChecked_ = {};
+  tableMemo_ = {};
+}
+
 function db_() {
+  if (ss_) return ss_;
+  ss_ = openDb_();
+  return ss_;
+}
+
+function openDb_() {
   const props = PropertiesService.getScriptProperties();
   const id = props.getProperty('DB_ID');
   if (id) return SpreadsheetApp.openById(id);
@@ -1481,35 +1508,48 @@ function db_() {
   return ss;
 }
 
-const headerChecked_ = {};
+/** The sheet of a table (created if missing). Its header row is checked by checkHeader_. */
 function sheet_(name) {
+  if (sheets_[name]) return sheets_[name];
   const ss = db_();
   let sh = ss.getSheetByName(name);
-  if (sh && !headerChecked_[name]) {
-    headerChecked_[name] = true;
-    const cols = DB_SCHEMA[name].length;
-    const head = sh.getRange(1, 1, 1, cols).getDisplayValues()[0];
-    if (head.join('|') !== DB_SCHEMA[name].join('|')) {
-      sh.getRange(1, 1, sh.getMaxRows(), cols).setNumberFormat('@');
-      sh.getRange(1, 1, 1, cols).setValues([DB_SCHEMA[name]]).setFontWeight('bold');
-    }
-  }
   if (!sh) {
     sh = ss.insertSheet(name);
     const cols = DB_SCHEMA[name].length;
     sh.getRange(1, 1, sh.getMaxRows(), cols).setNumberFormat('@'); // keep dates & PINs as plain text
     sh.getRange(1, 1, 1, cols).setValues([DB_SCHEMA[name]]).setFontWeight('bold');
     sh.setFrozenRows(1);
+    headerChecked_[name] = true;
   }
+  sheets_[name] = sh;
   return sh;
 }
 
+/** Columns added in a newer version get their header written (head = the current first row, if already read). */
+function checkHeader_(name, sh, head) {
+  if (headerChecked_[name]) return;
+  headerChecked_[name] = true;
+  const cols = DB_SCHEMA[name].length;
+  if (!head) head = sh.getRange(1, 1, 1, cols).getDisplayValues()[0];
+  if (head.join('|') !== DB_SCHEMA[name].join('|')) {
+    sh.getRange(1, 1, sh.getMaxRows(), cols).setNumberFormat('@');
+    sh.getRange(1, 1, 1, cols).setValues([DB_SCHEMA[name]]).setFontWeight('bold');
+  }
+}
+
 function readTable_(name) {
-  const sh = sheet_(name);
-  const last = sh.getLastRow();
-  if (last < 2) return [];
   const keys = DB_SCHEMA[name];
-  return sh.getRange(2, 1, last - 1, keys.length).getDisplayValues()
+  let values = tableMemo_[name];
+  if (!values) {
+    const sh = sheet_(name);
+    const last = sh.getLastRow();
+    // Header and data in one read.
+    const all = last >= 1 ? sh.getRange(1, 1, last, keys.length).getDisplayValues() : [];
+    checkHeader_(name, sh, all[0] || keys.map(() => ''));
+    values = all.slice(1);
+    tableMemo_[name] = values;
+  }
+  return values
     .map((row, i) => {
       const o = { _row: i + 2 };
       keys.forEach((k, j) => { o[k] = row[j]; });
@@ -1521,6 +1561,8 @@ function readTable_(name) {
 /** Replaces the whole table with `rows` in a single write. */
 function writeTable_(name, rows) {
   const sh = sheet_(name);
+  checkHeader_(name, sh);
+  delete tableMemo_[name];
   const keys = DB_SCHEMA[name];
   const last = sh.getLastRow();
   if (rows.length) {
@@ -1533,7 +1575,10 @@ function writeTable_(name, rows) {
 
 function updateRow_(name, rowNumber, changes) {
   const keys = DB_SCHEMA[name];
-  const range = sheet_(name).getRange(rowNumber, 1, 1, keys.length);
+  const sh = sheet_(name);
+  checkHeader_(name, sh);
+  delete tableMemo_[name];
+  const range = sh.getRange(rowNumber, 1, 1, keys.length);
   const row = range.getDisplayValues()[0];
   keys.forEach((k, j) => { if (changes[k] !== undefined) row[j] = String(changes[k]); });
   range.setNumberFormat('@');
@@ -1578,6 +1623,7 @@ function withLock_(fn) {
   if (lockDepth_ > 0) return fn();
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
+  tableMemo_ = {};   // someone may have saved while we waited: read fresh under the lock
   lockDepth_++;
   try {
     return fn();

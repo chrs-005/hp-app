@@ -566,6 +566,32 @@ window.HP_API_URL = window.HP_API_URL || '';
 document.addEventListener('touchmove', (e) => { if (e.touches.length > 1) e.preventDefault(); }, { passive: false });
 document.addEventListener('dblclick', (e) => e.preventDefault(), { passive: false });
 
+// iPhone: after the keyboard closes, iOS can leave the page shifted, with the bottom menu
+// floating in the middle of the screen. Nudge the page so iOS puts everything back.
+function healViewport() {
+  const a = document.activeElement;
+  if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return;   // keyboard still open
+  const y = window.scrollY;
+  window.scrollTo(0, y > 0 ? y - 1 : y + 1);
+  window.scrollTo(0, y);
+  document.querySelectorAll('.tabbar, .topbar').forEach(el => {
+    el.style.transform = 'translateZ(0)';
+    void el.offsetHeight;
+    el.style.transform = '';
+  });
+}
+const healSoon = () => { setTimeout(healViewport, 60); setTimeout(healViewport, 400); };
+document.addEventListener('focusout', healSoon);
+if (window.visualViewport) window.visualViewport.addEventListener('resize', healSoon);
+window.addEventListener('pageshow', healSoon);
+window.addEventListener('orientationchange', healSoon);
+/** Closes the keyboard before the screen is replaced (a removed input can leave iOS shifted). */
+function dropFocus() {
+  const a = document.activeElement;
+  if (a && a !== document.body && a.blur) a.blur();
+  healSoon();
+}
+
 const $ = (sel, el) => (el || document).querySelector(sel);
 const $$ = (sel, el) => Array.from((el || document).querySelectorAll(sel));
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -692,6 +718,21 @@ function call(action, payload) {
 }
 
 // =================================================================== state
+// The last data loaded is kept on the phone: the app shows it at once when opened and
+// updates it from the server in the background.
+const CACHE_KEY = 'hp.cache';
+function saveCache() {
+  if (!S.token || !S.data) return;
+  try { localStorage.setItem(CACHE_KEY, JSON.stringify({ token: S.token, boot: S.boot, data: S.data })); } catch (e) { /* full or blocked */ }
+}
+function readCache() {
+  try {
+    const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null');
+    return c && c.token === S.token && c.data && c.data.me && c.boot ? c : null;
+  } catch (e) { return null; }
+}
+function clearCache() { store.set(CACHE_KEY, null); }
+
 const S = {
   token: store.get('hp.token'),
   boot: null,
@@ -874,7 +915,8 @@ window.addEventListener('beforeunload', (e) => {
   if (S.pending.size || S.inflight || moneyPending.size || moneyInflight || progBatch.pending.size || progBatch.busy) { e.preventDefault(); e.returnValue = ''; }
 });
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') { flush(); flushMoney(); progBatch.flush(); return; }
+  if (document.visibilityState === 'hidden') { flush(); flushMoney(); progBatch.flush(); saveCache(); return; }
+  healSoon();
   if (S.data && !S.pending.size && !S.inflight && !moneyPending.size && !moneyInflight && !progBatch.pending.size && !progBatch.busy &&
     Date.now() - S.loadedAt > 60000) refresh(true);
 });
@@ -891,6 +933,7 @@ function openModal(html, opts) {
   const close = () => {
     if (closed) return;
     closed = true;
+    if (wrap.contains(document.activeElement)) dropFocus();
     wrap.classList.remove('open');
     setTimeout(() => wrap.remove(), 200);
     document.removeEventListener('keydown', onKey);
@@ -916,8 +959,25 @@ function confirmBox(title, text, okLabel, danger) {
 const app = $('#app');
 
 async function start() {
+  if (window.HPMockReady) await window.HPMockReady;
+  const cached = S.token ? readCache() : null;
+  if (cached) {
+    // Open at once with the data from last time, then update it.
+    S.boot = cached.boot;
+    S.data = cached.data;
+    indexData();
+    renderShell();
+    go(S.tab);
+    call('bootstrap').then(b => { S.boot = b; saveCache(); }).catch(() => {});
+    showUpdating(true);
+    await refresh(true);
+    showUpdating(false);
+    return;
+  }
+  // Signed in but nothing kept yet: ask for both at the same time.
+  const statePromise = S.token ? call('state') : null;
+  if (statePromise) statePromise.catch(() => {});   // handled in loadState
   try {
-    if (window.HPMockReady) await window.HPMockReady;
     S.boot = await call('bootstrap');
   } catch (e) {
     app.innerHTML = '<div class="auth"><div class="card auth-card"><h1>Cannot reach the app</h1><p class="sub">' + esc(e.message) + '</p><button class="btn primary block" onclick="location.reload()">Try again</button></div></div>';
@@ -925,12 +985,12 @@ async function start() {
   }
   if (S.boot.needsSetup) return renderSetup();
   if (!S.token) return renderLogin();
-  await loadState();
+  await loadState(statePromise);
 }
 
-async function loadState() {
+async function loadState(statePromise) {
   try {
-    S.data = await call('state');
+    S.data = await (statePromise || call('state'));
   } catch (e) {
     if (e.message === 'AUTH') return logout();
     app.innerHTML = '<div class="auth"><div class="card auth-card"><h1>Something went wrong</h1><p class="sub">' + esc(e.message) + '</p><button class="btn primary block" onclick="location.reload()">Try again</button></div></div>';
@@ -938,9 +998,19 @@ async function loadState() {
   }
   S.loadedAt = Date.now();
   indexData();
+  saveCache();
+  dropFocus();
   renderShell();
   go(S.tab);
   announceMembersSync();
+}
+
+/** Plain text in the top bar while the data shown is being updated. */
+function showUpdating(on) {
+  const el = $('#saveState');
+  if (!el) return;
+  if (on && !el.textContent) { el.className = 'save-state'; el.textContent = 'Updating…'; }
+  if (!on && el.textContent === 'Updating…') el.textContent = '';
 }
 
 /** quiet = background refresh. The ↻ button (not quiet) also checks the Drive members file now. */
@@ -952,6 +1022,7 @@ async function refresh(quiet) {
     S.data = await call('state', quiet ? {} : { sync: true });
     S.loadedAt = Date.now();
     indexData();
+    saveCache();
     go(S.tab, true);
     if (!announceMembersSync() && !quiet) toast('Up to date');
   } catch (e) {
@@ -1068,6 +1139,7 @@ async function logout() {
   S.token = null;
   S.data = null;
   store.set('hp.token', null);
+  clearCache();
   S.pending.clear();
   call('bootstrap').then(b => { S.boot = b; renderLogin(); }).catch(() => renderLogin());
 }
@@ -1097,6 +1169,7 @@ function renderLogin() {
       S.token = res.token;
       store.set('hp.lastName', name);
       store.set('hp.token', res.token);
+      dropFocus();
       app.innerHTML = '<div class="loading"><div><div class="spinner"></div>Loading…</div></div>';
       await loadState();
     } catch (err) {

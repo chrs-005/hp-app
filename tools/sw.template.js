@@ -45,15 +45,27 @@ self.addEventListener('notificationclick', (event) => {
   }));
 });
 
+// Fresh copy when the network answers fast; otherwise the saved copy right away (the fresh
+// one still lands in the cache for next time). So a slow connection never delays the opening.
+const FAST_MS = 1200;
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
-  event.respondWith(
-    fetch(req)
-      .then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(req, copy));
-        return res;
-      })
-      .catch(() => caches.match(req).then((hit) => hit || caches.match('index.html'))));
+  const network = fetch(req).then((res) => {
+    if (res && res.ok) {
+      const copy = res.clone();
+      caches.open(CACHE).then((c) => c.put(req, copy));
+    }
+    return res;
+  });
+  event.waitUntil(network.then(() => {}, () => {}));
+  const saved = () => caches.match(req, { ignoreSearch: true }).then((hit) => hit || (req.mode === 'navigate' ? caches.match('index.html') : null));
+  event.respondWith(new Promise((resolve) => {
+    let done = false;
+    const give = (res) => { if (!done && res) { done = true; resolve(res); } };
+    const timer = setTimeout(() => saved().then(give), FAST_MS);
+    network.then((res) => { clearTimeout(timer); give(res); })
+      .catch(() => { clearTimeout(timer); saved().then((hit) => { give(hit); if (!done) { done = true; resolve(Response.error()); } }); });
+    // Slow network and nothing saved: the network answer above is still used when it comes.
+  }));
 });
