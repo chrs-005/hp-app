@@ -63,17 +63,6 @@
     call('saveAttendance', { entries: members.slice(0, 15).map((m, i) => ({
       date: evs[1].id, memberId: m.id, phase: 'wed', status: i % 5 === 2 ? 'out' : 'coming', reason: i % 5 === 2 ? 'Travelling' : '',
     })) }, token);
-    // Money: a troupe order (Prêt) half handed out, and one scout's single order.
-    let mon = call('saveOrder', { kind: 'troupe', title: 'Prêt', price: 12, memberIds: members.map(m => m.id) }, token);
-    const pret = mon.lines.filter(l => l.orderId === mon.id);
-    call('setLines', { ids: pret.filter((l, i) => i % 3 !== 0).map(l => l.id), given: true }, token);
-    call('setLines', { ids: pret.filter((l, i) => i % 4 !== 1).map(l => l.id), paid: true }, token);
-    mon = call('saveOrder', { kind: 'single', memberId: members[4].id, items: [
-      { item: 'Chemise', variant: 'S', price: 15 }, { item: 'Ceinture', variant: '110', price: 15 }] }, token);
-    const single = mon.lines.filter(l => l.orderId === mon.id);
-    call('setLines', { ids: single.map(l => l.id), paid: true }, token);
-    call('updateLine', { id: single[1].id, given: true }, token);
-
     // Progression: levels (each level includes the ones before) and typed badges, made up.
     const g = call('state', {}, token).prog.groups.filter(x => x.kind === 'stage');
     const badgeNames = ['Secourisme', 'Cuisine', 'Topographie', 'Nature'];

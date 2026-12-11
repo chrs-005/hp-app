@@ -82,7 +82,7 @@ Then sign in with full name + PIN (asked only once).
   before — by Wednesday for réunions) and **They came** (what really happened).
 - **Presence → Overview / Stats** (chief) — the grid like the Excel register, and the statistics.
 - **Progression** — CPs and chiefs: level (Promesse < Seconde classe < Première classe < Troupe Raider; ticking a level ticks the ones before) and badges typed by name.
-- **Money** and **Admin** — chief only. SPs do not have access to the app.
+- **Admin** — chief only. SPs do not have access to the app.
 
 ## Rules
 
