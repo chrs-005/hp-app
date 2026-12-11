@@ -307,6 +307,7 @@ label.field + label.field { margin-top: 12px; }
 .step .st-txt { flex: 1; min-width: 0; }
 .step .st-txt b { display: block; }
 .step .st-txt span { font-size: 13px; color: var(--muted); }
+.step .st-txt .late-txt { color: var(--bad-ink); font-weight: 600; }
 
 /* ---------- stats ---------- */
 .kpis { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1064,7 +1065,7 @@ async function drawReminders() {
   const el = $('#remCard');
   if (!el) return;
   const head = '<div class="card-head"><h2>Reminders</h2></div><div class="card-body">';
-  const when = 'Wednesday and Saturday at 5 pm, plus Thursday and Sunday if your scouts are still not filled.';
+  const when = 'at 4 pm and 9 pm while some of your scouts are not filled (one notification for everything).';
   let html = '';
   if (!pushSupported()) {
     if (isIos() && !isStandalone() && window.HP_PWA) {
@@ -1287,12 +1288,96 @@ function go(tabId, keepScroll) {
 }
 
 // =================================================================== HOME
+// To do: the same rules as the reminders on the phones (Code.gs todo_).
+const TODO_DAYS = 28;
+/**
+ * Everything still to fill for these patrols: réunions of the last 4 weeks (who came), next
+ * Saturday from Tuesday (who is coming), camps / events (starting within a week, or ended).
+ */
+function todoList(patrols) {
+  const today = todayIso();
+  const season = S.data.settings.seasonStart;
+  const from = S.data.todoFrom || season;
+  const oldest = addDays(today, -TODO_DAYS);
+  const dow = parseIso(today).getDay();
+  const lastSat = addDays(today, -((dow + 1) % 7));
+  const out = new Map();
+  const add = (key, kind, phase, date, title, patrol, ids) => {
+    const n = ids.filter(id => !(rec(key, id) || {})[phase + 'Status']).length;
+    if (!n) return;
+    const k = key + '|' + phase;
+    if (!out.has(k)) out.set(k, { key: key, kind: kind, phase: phase, date: date, title: title, missing: 0, patrols: [] });
+    const t = out.get(k);
+    t.missing += n;
+    t.patrols.push([patrol, n]);
+  };
+  patrols.forEach(patrol => {
+    const ids = activeMembers([patrol]).map(m => m.id);
+    if (!ids.length) return;
+    for (let d = lastSat; d >= oldest && d >= from; d = addDays(d, -7)) {
+      if (!isCancelled(d)) add(d, 'reunion', 'sat', d, 'Réunion', patrol, ids);
+    }
+    if (dow >= 2 && dow <= 5) {
+      const next = addDays(today, 6 - dow);
+      if (!isCancelled(next) && next >= season) add(next, 'reunion', 'wed', next, 'Réunion', patrol, ids);
+    }
+    S.data.events.forEach(ev => {
+      const own = ev.patrolDates && ev.patrolDates[patrol];
+      if (ev.patrolDates && !own) return;
+      const w = own || ev;
+      if (!w.date) return;
+      const end = w.endDate || w.date;
+      if (today < w.date && w.date <= addDays(today, 7)) add(ev.id, 'event', 'wed', w.date, ev.title, patrol, ids);
+      if (end <= today && end >= oldest && end >= from) add(ev.id, 'event', 'sat', end, ev.title, patrol, ids);
+    });
+  });
+  return Array.from(out.values()).sort((a, b) => (a.phase === b.phase ? 0 : a.phase === 'sat' ? -1 : 1) || a.date.localeCompare(b.date));
+}
+
+function todoCard(patrols) {
+  const tasks = todoList(patrols);
+  const many = patrols.length > 1;
+  const today = todayIso();
+  const row = (t, i) => {
+    const what = t.phase === 'sat' ? 'Who came' : 'Who is coming';
+    const title = t.kind === 'event'
+      ? esc(t.title) + ' · ' + what.toLowerCase() + (t.phase === 'wed' ? ' (starts ' + esc(fmtShort(t.date)) + ')' : '')
+      : what + ' · ' + esc(fmtDate(t.date, { weekday: 'short', day: 'numeric', month: 'short' }));
+    const weeksLate = t.phase === 'sat' ? Math.floor((parseIso(today) - parseIso(t.date)) / (7 * 86400000)) : 0;
+    const who = many
+      ? t.patrols.sort((a, b) => patrolRank(a[0]) - patrolRank(b[0])).map(p => esc(p[0]) + ' ' + p[1]).join(' · ')
+      : plural(t.missing, 'scout') + ' not filled';
+    return '<div class="step"><div class="st-ic">' + icon(t.phase === 'wed' ? 'calendar' : 'presence') + '</div>' +
+      '<div class="st-txt"><b>' + title + '</b><span>' + who +
+        (weeksLate >= 1 ? ' · <span class="late-txt">' + (weeksLate === 1 ? '1 week late' : weeksLate + ' weeks late') + '</span>' : '') + '</span></div>' +
+      '<button class="btn sm primary" data-todo="' + i + '">Fill</button></div>';
+  };
+  const html = '<section class="card todo-card"><div class="card-head"><h2>To do' + (many ? ' · all patrols' : '') + '</h2>' +
+      (tasks.length ? '<span class="muted small">' + tasks.length + '</span>' : '') + '</div>' +
+    '<div class="card-body" style="padding-top:4px;padding-bottom:4px">' +
+      (tasks.length ? tasks.map(row).join('')
+        : '<div class="step"><div class="st-ic done">' + icon('check') + '</div><div class="st-txt"><b>Nothing to fill</b><span>Everything is up to date. Thank you!</span></div></div>') +
+    '</div></section>';
+  return { html: html, tasks: tasks };
+}
+
+/** Opens Presence on a to-do item. */
+function openTodo(t) {
+  const P = S.presence;
+  Object.assign(P, defaultMeeting(), { day: todayIso() });
+  if (t.kind === 'event') { P.mode = 'event'; P.eventId = t.key; }
+  else { P.mode = 'reunion'; P.date = t.key; }
+  P.phase = t.phase;
+  if (t.patrols.length === 1 && myPatrols().length > 1) P.patrol = t.patrols[0][0];
+  S.presenceSub = 'fill';
+  go('presence');
+}
+
 function renderHome(v) {
   const me = S.data.me;
   const patrols = myPatrols();
   const members = activeMembers(patrols);
   const next = nearestSaturday(todayIso());
-  const last = addDays(next, -7);
   const filled = (date, phase) => members.filter(m => (rec(date, m.id) || {})[phase + 'Status']).length;
   const step = (date, phase, title) => {
     const n = filled(date, phase);
@@ -1301,7 +1386,7 @@ function renderHome(v) {
       '<div class="st-txt"><b>' + title + '</b><span>' + n + ' of ' + members.length + ' scouts filled</span></div>' +
       '<button class="btn sm ' + (done ? '' : 'primary') + '" data-go="' + date + '|' + phase + '">' + (done ? 'Review' : 'Fill in') + '</button></div>';
   };
-  const lastMissing = members.length - filled(last, 'sat');
+  const todo = todoCard(patrols);
 
   let html =
     '<div class="hello"><h1>Hi ' + esc(firstName(me.name)) + '</h1><p class="sub">' +
@@ -1313,6 +1398,7 @@ function renderHome(v) {
   }
 
   html += '<div class="grid-2">';
+  html += todo.html;
   html += '<section class="card"><div class="card-head"><h2>' + esc(fmtLong(next)) + '</h2><span class="pill accent">' + relLabel(next) + '</span></div><div class="card-body" style="padding-top:4px;padding-bottom:4px">' +
     (isCancelled(next)
       ? '<div class="banner bad" style="margin:12px 0">' + icon('calendar') + '<span class="grow"><b>No réunion this Saturday</b>' +
@@ -1321,11 +1407,6 @@ function renderHome(v) {
       : step(next, 'wed', 'They said · by Wednesday') + step(next, 'sat', 'They came · on Saturday') +
         (isAdmin() ? '<div class="step"><button class="btn ghost sm" style="padding-left:0" data-reunion-off="' + next + '">' + icon('calendar', 'sm') + 'No réunion this Saturday?</button></div>' : '')) +
     '</div></section>';
-
-  if (lastMissing > 0 && !isCancelled(last) && last >= S.data.settings.seasonStart) {
-    html += '<section class="card"><div class="card-head"><h2>' + esc(fmtLong(last)) + '</h2><span class="pill warn">' + plural(lastMissing, 'scout') + ' not marked</span></div><div class="card-body" style="padding-top:4px;padding-bottom:4px">' +
-      step(last, 'sat', 'They came · on Saturday') + '</div></section>';
-  }
 
   const stats = computeStats();
   const alerts = stats.rows.filter(r => patrols.indexOf(r.m.patrol) >= 0 && needsAttention(r))
@@ -1351,6 +1432,7 @@ function renderHome(v) {
       go('presence');
     };
   });
+  $$('[data-todo]', v).forEach(b => { b.onclick = () => openTodo(todo.tasks[Number(b.dataset.todo)]); });
   $$('[data-tab-go]', v).forEach(b => { b.onclick = () => go(b.dataset.tabGo); });
   $$('[data-member]', v).forEach(b => { b.onclick = () => openMemberHistory(b.dataset.member); });
   $('[data-act="logout2"]', v).onclick = logout;
@@ -3035,7 +3117,7 @@ function renderAdmin(v) {
       '<label class="field">Red when attendance is under … %<input class="input" type="number" inputmode="numeric" min="0" max="100" name="lowPct" value="' + set.lowPct + '"></label>' +
       '<button class="btn primary" type="submit" style="margin-top:16px">Save rules</button></form>' +
       '<div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--hair)"><h3>Reminders</h3>' +
-        '<p class="sub">' + (S.data.reminders === true ? icon('check', 'sm') + ' On: Wednesday and Saturday at 5 pm to the CP and SP who still have scouts to fill, again Thursday and Sunday if not done.'
+        '<p class="sub">' + (S.data.reminders === true ? icon('check', 'sm') + ' On: every day at 4 pm and 9 pm (not Saturday 4 pm), each CP who still has scouts to fill gets one notification listing everything: who came at the réunions of the last 4 weeks, who is coming next Saturday (Wednesday to Friday), and camps / events. Mark the Saturdays without réunion so nobody is reminded about them.'
           : 'Off. To switch them on, open the script in Apps Script, choose <b>setupReminders</b> next to ▷ Run, and click Run once.') + '</p>' +
         '<button class="btn sm" id="testPush" style="margin-top:10px">Send me a test notification</button></div>' +
       '</div></section>' +

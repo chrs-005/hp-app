@@ -244,24 +244,40 @@ for (let i = 0; i < 5; i++) {
 const st6 = c6('state', {}, t6);
 assert.strictEqual(st6.reminders, false);
 s6.setupReminders();
-assert.deepStrictEqual(f6.net.triggers.map(t => t.fn + '@' + t.day + ' ' + t.hour), ['notifyWednesday@WEDNESDAY 17', 'notifyThursday@THURSDAY 17', 'notifySaturday@SATURDAY 17', 'notifySunday@SUNDAY 17']);
+const trig = () => f6.net.triggers.map(t => t.fn + '@' + t.day + ' ' + t.hour);
+assert.deepStrictEqual(trig(), ['notifyAfternoon@DAILY 16', 'notifyEvening@DAILY 21']);
 s6.setupReminders();
-assert.strictEqual(f6.net.triggers.length, 4);                           // running it twice does not duplicate
+assert.strictEqual(f6.net.triggers.length, 2);                           // running it twice does not duplicate
 assert.strictEqual(c6('state', {}, t6).reminders, true);
+// Triggers of the older version are switched over when the chief opens the app.
+f6.net.triggers.length = 0;
+['notifyWednesday', 'notifyThursday', 'notifySaturday', 'notifySunday'].forEach(fn => f6.net.triggers.push({ fn: fn, day: 'X', hour: 17 }));
+f6.CacheService.getScriptCache().remove('remindersOn');
+assert.strictEqual(c6('state', {}, t6).reminders, true);
+assert.deepStrictEqual(trig(), ['notifyAfternoon@DAILY 16', 'notifyEvening@DAILY 21']);
+
 const made6 = c6('createLeaderAccounts', {}, t6).created;
 const panda6 = made6.filter(x => x.patrol === 'Panda');
 const bison6 = made6.find(x => x.patrol === 'Bison');
 assert.strictEqual(panda6.length, 1);
 const tokOf = (x) => c6('login', { name: x.name, pin: x.pin }).token;
-c6('savePush', { endpoint: 'https://fcm.googleapis.com/fcm/send/panda-1' }, tokOf(panda6[0]));
-c6('savePush', { endpoint: 'https://web.push.apple.com/panda-2' }, tokOf(panda6[0]));   // his second phone
-c6('savePush', { endpoint: 'https://updates.push.services.mozilla.com/bison' }, tokOf(bison6));
+const pandaTok = tokOf(panda6[0]);
+const bisonTok = tokOf(bison6);
+const PANDA = 'https://fcm.googleapis.com/fcm/send/panda-1';
+const BISON = 'https://updates.push.services.mozilla.com/bison';
+c6('savePush', { endpoint: PANDA }, pandaTok);
+c6('savePush', { endpoint: 'https://web.push.apple.com/panda-2' }, pandaTok);   // his second phone
+c6('savePush', { endpoint: BISON }, bisonTok);
 assert.match(s6.api({ action: 'savePush', payload: { endpoint: 'http://evil' }, token: t6 }).error, /Bad subscription/);
 assert.match(s6.api({ action: 'testPush', payload: {}, token: t6 }).error, /Turn on reminders/);
+const ids6 = c6('state', {}, t6).members;
+const scoutsOf = (patrol) => ids6.filter(m => m.patrol === patrol && m.active).map(m => m.id);
+const fill = (tok, patrol, date, phase) => c6('saveAttendance', { entries: scoutsOf(patrol).map(id => ({ date: date, memberId: id, phase: phase, status: phase === 'wed' ? 'coming' : 'present' })) }, tok);
+const text = (endpoint) => c6('pushText', { endpoint: endpoint });
 
-// Wednesday 14 Oct 2026, nothing filled for Saturday 17 -> all three phones.
-f6.net.now = new Date(2026, 9, 14, 17, 0);
-s6.notifyWednesday();
+// Wednesday 14 Oct 2026 4 pm, nothing filled: the 4 last Saturdays + next Saturday, in ONE notification.
+f6.net.now = new Date(2026, 9, 14, 16, 0);
+s6.notifyAfternoon();
 assert.strictEqual(f6.net.requests.length, 3);
 const req = f6.net.requests[0];
 assert.strictEqual(req.params.method, 'post');
@@ -269,39 +285,62 @@ assert.strictEqual(req.params.payload, '');
 assert.match(req.params.headers.Authorization, /^vapid t=[\w-]+\.[\w-]+\.[\w-]+, k=[\w-]{87}$/);
 assert.strictEqual(req.params.headers.TTL, '86400');
 assert.ok(f6.net.requests.some(r => JSON.parse(Buffer.from(r.params.headers.Authorization.split('.')[1], 'base64url')).aud === 'https://web.push.apple.com'));
+let tx = text(PANDA);
+assert.strictEqual(tx.title, '5 things to fill');
+assert.deepStrictEqual(tx.body.split('\n'), [
+  '• Who came on Sat 19 Sep (10 scouts)', '• Who came on Sat 26 Sep (10 scouts)', '• Who came on Sat 3 Oct (10 scouts)',
+  '• Who came on Sat 10 Oct (10 scouts)', '• Who is coming on Sat 17 Oct (10 scouts)']);
+assert.strictEqual(text('https://unknown').body, 'Everything is filled. Thank you!');   // nothing about anyone
 
-// Thursday: Panda filled everything -> only Bison's phone gets the reminder.
-const st6b = c6('state', {}, t6);
-c6('saveAttendance', { entries: st6b.members.filter(m => m.patrol === 'Panda').map(m => ({ date: '2026-10-17', memberId: m.id, phase: 'wed', status: 'coming' })) }, t6);
+// Panda fills everything -> Thursday 9 pm only Bison's phone rings.
+['2026-09-19', '2026-09-26', '2026-10-03', '2026-10-10'].forEach(d => fill(pandaTok, 'Panda', d, 'sat'));
+fill(pandaTok, 'Panda', '2026-10-17', 'wed');
 f6.net.requests = [];
-f6.net.now = new Date(2026, 9, 15, 17, 0);
-s6.notifyThursday();
-assert.deepStrictEqual(f6.net.requests.map(r => r.url), ['https://updates.push.services.mozilla.com/bison']);
+f6.net.now = new Date(2026, 9, 15, 21, 0);
+s6.notifyEvening();
+assert.deepStrictEqual(f6.net.requests.map(r => r.url), [BISON]);
+assert.strictEqual(text(PANDA).title, 'HP App');
+// Bison fills the old Saturdays but not who is coming -> one simple reminder.
+['2026-09-19', '2026-09-26', '2026-10-03', '2026-10-10'].forEach(d => fill(bisonTok, 'Bison', d, 'sat'));
+tx = text(BISON);
+assert.deepStrictEqual(tx, { title: 'Who is coming on Sat 17 Oct?', body: '10 scouts not filled yet. Tap to fill.' });
 
-// Saturday: "They came" is a different question -> everyone again. A dead phone (410) is forgotten.
+// Saturday 4 pm: the réunion is on, nobody is bothered. 9 pm: "who came today" for everyone.
 f6.net.requests = [];
 f6.net.respond = (url) => (url.indexOf('apple') >= 0 ? 410 : 201);
-f6.net.now = new Date(2026, 9, 17, 17, 0);
-s6.notifySaturday();
+f6.net.now = new Date(2026, 9, 17, 16, 0);
+s6.notifyAfternoon();
+assert.strictEqual(f6.net.requests.length, 0);
+f6.net.now = new Date(2026, 9, 17, 21, 0);
+s6.notifyEvening();
 assert.strictEqual(f6.net.requests.length, 3);
+assert.strictEqual(text(PANDA).title, 'Who came on Sat 17 Oct?');
 f6.net.requests = [];
-f6.net.now = new Date(2026, 9, 18, 17, 0);
-s6.notifySunday();                                                       // still about Saturday 17
-assert.strictEqual(f6.net.requests.length, 2);
+f6.net.now = new Date(2026, 9, 18, 16, 0);
+s6.notifySunday();                                                       // a trigger of the older version still works
+assert.strictEqual(f6.net.requests.length, 2);                           // the dead phone (410) was forgotten
 assert.ok(!f6.net.requests.some(r => r.url.indexOf('apple') >= 0));
 
-// No meeting that Saturday -> no notifications.
+// No réunion on the 24th; Panda filled the 17th -> nothing for Panda. Bison still owes the 17th.
 c6('setMeeting', { date: '2026-10-24', cancelled: true }, t6);
+fill(pandaTok, 'Panda', '2026-10-17', 'sat');
 f6.net.requests = [];
-f6.net.now = new Date(2026, 9, 21, 17, 0);
-s6.notifyWednesday();
-assert.strictEqual(f6.net.requests.length, 0);
+f6.net.now = new Date(2026, 9, 21, 16, 0);
+s6.notifyAfternoon();
+assert.deepStrictEqual(f6.net.requests.map(r => r.url), [BISON]);
+// Camp Patrouille with Panda's own dates, starting within a week -> "who is coming" for Panda only.
+c6('saveEvent', { id: 'ev_camp-patrouille', title: 'Camp Patrouille', patrolDates: { Panda: { date: '2026-10-28', endDate: '2026-10-30' } } }, t6);
+assert.deepStrictEqual(text(PANDA), { title: 'Camp Patrouille: who is coming?', body: '10 scouts not filled yet. Tap to fill.' });
+assert.ok(text(BISON).body.indexOf('Camp') < 0);
+// After the camp: "who came".
+f6.net.now = new Date(2026, 9, 31, 21, 0);
+fill(pandaTok, 'Panda', '2026-10-31', 'sat');
+assert.strictEqual(text(PANDA).title, 'Camp Patrouille: who came?');
 
 // Test button and turning reminders off.
 f6.net.respond = () => 201;
-const bisonTok = tokOf(bison6);
 assert.strictEqual(c6('testPush', {}, bisonTok).sent, 1);
-c6('removePush', { endpoint: 'https://updates.push.services.mozilla.com/bison' }, bisonTok);
+c6('removePush', { endpoint: BISON }, bisonTok);
 assert.match(s6.api({ action: 'testPush', payload: {}, token: bisonTok }).error, /Turn on reminders/);
 
 // ---- Money (chief only): troupe orders, single orders, given / paid.

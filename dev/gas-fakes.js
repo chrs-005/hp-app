@@ -205,6 +205,7 @@
             atHour: (h) => { t.hour = h; return b; },
             nearMinute: (m) => { t.minute = m; return b; },
             everyWeeks: () => b,
+            everyDays: () => { t.day = 'DAILY'; return b; },
             create: () => { net.triggers.push(t); return t; },
           };
           return b;
@@ -219,7 +220,7 @@
   /** Evaluates Code.gs with the fake services in scope and returns its entry points. */
   function loadServer(code, fakes) {
     const names = Object.keys(fakes).filter(k => k !== 'persist' && k !== 'drive' && k !== 'net');
-    const exported = ['api', 'parseRoster_', 'setupReminders', 'notifyWednesday', 'notifyThursday', 'notifySaturday', 'notifySunday', 'vapidJwt_'];
+    const exported = ['api', 'parseRoster_', 'setupReminders', 'notifyWednesday', 'notifyThursday', 'notifySaturday', 'notifySunday', 'notifyAfternoon', 'notifyEvening', 'vapidJwt_'];
     const factory = new Function(...names, code + '\n;return {' + exported.map(n => n + ': ' + n).join(', ') + '};');
     return factory(...names.map(n => fakes[n]));
   }

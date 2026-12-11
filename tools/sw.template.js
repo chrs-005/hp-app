@@ -14,25 +14,40 @@ self.addEventListener('activate', (event) => {
       .then(() => self.clients.claim()));
 });
 
-// Reminders arrive as empty push messages; the text depends on the day they arrive
-// (Wednesday / Thursday: who is coming Saturday; Saturday / Sunday: who came).
-const REMINDERS = {
-  3: ['Who is coming Saturday?', 'Fill what your scouts said for Saturday\'s réunion.'],
-  4: ['Reminder: who is coming Saturday?', 'Some of your scouts are not filled yet.'],
-  6: ['Who came today?', 'Fill who came to the réunion.'],
-  0: ['Reminder: who came yesterday?', 'Some of your scouts are not marked yet.'],
-};
+// The server's address (config.js is written for the page, so give it a "window").
+try { self.window = self; importScripts('config.js'); } catch (e) { /* offline at install: fallback text */ }
+
+// Reminders arrive as empty push messages; the phone then asks the server what is still to
+// fill for its CP (everything in one notification). No answer -> a general reminder.
+async function reminderText() {
+  try {
+    const sub = await self.registration.pushManager.getSubscription();
+    if (sub && self.HP_API_URL) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      const res = await fetch(self.HP_API_URL, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'pushText', payload: { endpoint: sub.endpoint } }),
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      const j = await res.json();
+      if (j && j.ok && j.data && j.data.title) return j.data;
+    }
+  } catch (e) { /* use the general text */ }
+  return { title: 'HP App', body: 'Some of your scouts are not filled yet. Tap to fill.' };
+}
 
 self.addEventListener('push', (event) => {
-  const text = REMINDERS[new Date().getDay()] || ['HP App', 'Open the app to fill the attendance.'];
-  event.waitUntil(self.registration.showNotification(text[0], {
-    body: text[1],
+  event.waitUntil(reminderText().then((t) => self.registration.showNotification(t.title, {
+    body: t.body,
     icon: 'icons/icon-192.png',
     badge: 'icons/icon-192.png',
     tag: 'hp-reminder',
     renotify: true,
-    data: { url: './?tab=presence' },
-  }));
+    data: { url: './?tab=home' },
+  })));
 });
 
 self.addEventListener('notificationclick', (event) => {

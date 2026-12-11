@@ -95,6 +95,7 @@ const ACTIONS = {
   savePush: savePush_,
   removePush: removePush_,
   testPush: testPush_,
+  pushText: pushText_,
   saveOrder: saveOrder_,
   addLines: addLines_,
   updateLine: updateLine_,
@@ -222,6 +223,7 @@ function state_(p, token) {
     reminders: isAdmin ? remindersOn_() : null,
     money: isAdmin ? money_() : null,
     prog: prog_(me),
+    todoFrom: todoFrom_(cfg, readTable_('attendance')),
     serverTime: nowIso_(),
   };
 }
@@ -1154,26 +1156,39 @@ function diffRoster_(existing, incoming) {
 
 // ---------------------------------------------------------------- reminders (push notifications)
 //
-// Wednesday 5 pm: "who is coming Saturday?"   Thursday 5 pm: reminder if not filled.
-// Saturday 5 pm:  "who came today?"           Sunday 5 pm:   reminder if not filled.
-// Each phone gets a notification only if its leader still has scouts not filled.
-// Run setupReminders() once from the Apps Script editor to switch this on.
+// Every day at 4 pm and 9 pm (not Saturday 4 pm, during the réunion) each CP whose scouts
+// are not filled gets ONE notification listing everything still to fill:
+//   - who came: the réunions of the last 4 weeks, and camps / events that ended;
+//   - who is coming: next Saturday's réunion (Wednesday to Friday), camps / events starting within a week.
+// The phone asks for the text when the notification arrives (pushText), so it is always current.
+// Run setupReminders() once from the Apps Script editor to switch this on (older versions are
+// switched over automatically when the chief opens the app).
+
+const TODO_DAYS = 28;
+const REMINDER_HANDLERS = ['notifyAfternoon', 'notifyEvening'];
+const OLD_REMINDER_HANDLERS = ['notifyWednesday', 'notifyThursday', 'notifySaturday', 'notifySunday'];
 
 function setupReminders() {
-  const handlers = { notifyWednesday: 'WEDNESDAY', notifyThursday: 'THURSDAY', notifySaturday: 'SATURDAY', notifySunday: 'SUNDAY' };
-  ScriptApp.getProjectTriggers().forEach(t => { if (handlers[t.getHandlerFunction()]) ScriptApp.deleteTrigger(t); });
-  Object.keys(handlers).forEach(fn => {
-    ScriptApp.newTrigger(fn).timeBased().onWeekDay(ScriptApp.WeekDay[handlers[fn]]).atHour(17).nearMinute(0).everyWeeks(1).create();
-  });
+  const remove = {};
+  REMINDER_HANDLERS.concat(OLD_REMINDER_HANDLERS).forEach(h => { remove[h] = true; });
+  ScriptApp.getProjectTriggers().forEach(t => { if (remove[t.getHandlerFunction()]) ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('notifyAfternoon').timeBased().everyDays(1).atHour(16).nearMinute(0).create();
+  ScriptApp.newTrigger('notifyEvening').timeBased().everyDays(1).atHour(21).nearMinute(0).create();
   vapidPublicKey_();
   CacheService.getScriptCache().remove('remindersOn');
-  Logger.log('Reminders are on: Wednesday, Thursday, Saturday and Sunday around 5 pm (' + Session.getScriptTimeZone() + ').');
+  Logger.log('Reminders are on: every day around 4 pm and 9 pm (' + Session.getScriptTimeZone() + '), only to CPs with something to fill.');
 }
 
-function notifyWednesday() { sendReminders_('wed', 3); }
-function notifyThursday() { sendReminders_('wed', 2); }
-function notifySaturday() { sendReminders_('sat', 0); }
-function notifySunday() { sendReminders_('sat', -1); }
+function notifyAfternoon() {
+  if (weekday_(todayIso_()) === 6) return { sent: 0 };   // Saturday 4 pm: the réunion is on
+  return sendReminders_();
+}
+function notifyEvening() { return sendReminders_(); }
+// Triggers made by an older version: same job until setupReminders replaces them.
+function notifyWednesday() { return sendReminders_(); }
+function notifyThursday() { return sendReminders_(); }
+function notifySaturday() { return sendReminders_(); }
+function notifySunday() { return sendReminders_(); }
 
 function remindersOn_() {
   // Listing the triggers is slow, so the answer is kept 6 hours (setupReminders clears it).
@@ -1181,7 +1196,11 @@ function remindersOn_() {
   const hit = cache.get('remindersOn');
   if (hit) return hit === '1';
   try {
-    const on = ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'notifyWednesday');
+    const handlers = ScriptApp.getProjectTriggers().map(t => t.getHandlerFunction());
+    let on = handlers.indexOf('notifyEvening') >= 0;
+    if (!on && handlers.some(h => OLD_REMINDER_HANDLERS.indexOf(h) >= 0)) {
+      try { setupReminders(); on = true; } catch (err) { on = true; }   // switch to the new times
+    }
     cache.put('remindersOn', on ? '1' : '0', 21600);
     return on;
   } catch (err) {
@@ -1189,24 +1208,132 @@ function remindersOn_() {
   }
 }
 
-/** Sends to every phone whose leader has scouts without an answer for that Saturday. */
-function sendReminders_(phase, daysFromToday) {
-  const tz = Session.getScriptTimeZone();
-  const today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
-  const date = addDaysIso_(today, daysFromToday);
-  if (readTable_('meetings').some(m => m.date === date && m.cancelled === '1')) return { date: date, sent: 0 };
+function todayIso_() {
+  return Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+}
+function weekday_(iso) {
+  return new Date(Date.UTC(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)) - 1, Number(iso.slice(8, 10)))).getUTCDay();
+}
 
+/** Reminders look back from the season start, or from the first réunion filled in the app if later. */
+function todoFrom_(cfg, attendance) {
+  const season = settings_(cfg).seasonStart;
+  let first = '';
+  attendance.forEach(a => { if (isIsoDate_(a.date) && (a.wedStatus || a.satStatus) && (!first || a.date < first)) first = a.date; });
+  return first && first > season ? first : season;
+}
+
+/**
+ * Everything still to fill for these patrols, today:
+ * [{ key (date or event id), kind: 'reunion'|'event', phase: 'wed'|'sat', date, title, missing, patrols: { patrol: n } }]
+ * saidFrom: first weekday when "who is coming Saturday" counts (2 = Tuesday in the app, 3 = Wednesday for notifications).
+ */
+function todo_(patrols, today, saidFrom) {
+  const cfg = getConfig_();
+  const attendance = readTable_('attendance');
+  const from = todoFrom_(cfg, attendance);
+  const season = settings_(cfg).seasonStart;
+  const oldest = addDaysIso_(today, -TODO_DAYS);
   const filled = {};
-  readTable_('attendance').forEach(a => { if (a.date === date && a[phase + 'Status']) filled[a.memberId] = true; });
-  const members = readTable_('members').filter(m => m.active !== '0');
+  attendance.forEach(a => {
+    if (a.wedStatus) filled[a.date + '|' + a.memberId + '|wed'] = true;
+    if (a.satStatus) filled[a.date + '|' + a.memberId + '|sat'] = true;
+  });
+  const cancelled = {};
+  readTable_('meetings').forEach(m => { if (m.cancelled === '1') cancelled[m.date] = true; });
+  const scouts = {};
+  readTable_('members').forEach(m => {
+    if (m.active !== '0' && patrols.indexOf(m.patrol) >= 0) (scouts[m.patrol] = scouts[m.patrol] || []).push(m.id);
+  });
+  const events = events_();
+  const out = {};
+  const add = (key, kind, phase, date, title, patrol) => {
+    const n = scouts[patrol].filter(id => !filled[key + '|' + id + '|' + phase]).length;
+    if (!n) return;
+    const k = key + '|' + phase;
+    const t = out[k] = out[k] || { key: key, kind: kind, phase: phase, date: date, title: title, missing: 0, patrols: {} };
+    t.missing += n;
+    t.patrols[patrol] = n;
+  };
+  const dow = weekday_(today);
+  const lastSat = addDaysIso_(today, -((dow + 1) % 7));
+  Object.keys(scouts).forEach(patrol => {
+    for (let d = lastSat; d >= oldest && d >= from; d = addDaysIso_(d, -7)) {
+      if (!cancelled[d]) add(d, 'reunion', 'sat', d, 'Réunion', patrol);
+    }
+    if (dow >= saidFrom && dow <= 5) {
+      const next = addDaysIso_(today, 6 - dow);
+      if (!cancelled[next] && next >= season) add(next, 'reunion', 'wed', next, 'Réunion', patrol);
+    }
+    events.forEach(ev => {
+      const own = ev.patrolDates && ev.patrolDates[patrol];
+      if (ev.patrolDates && !own) return;
+      const w = own || ev;
+      if (!w.date) return;
+      const endDate = w.endDate || w.date;
+      if (today < w.date && w.date <= addDaysIso_(today, 7)) add(ev.id, 'event', 'wed', w.date, ev.title, patrol);
+      if (endDate <= today && endDate >= oldest && endDate >= from) add(ev.id, 'event', 'sat', endDate, ev.title, patrol);
+    });
+  });
+  return Object.keys(out).map(k => out[k])
+    .sort((a, b) => (a.phase === b.phase ? 0 : a.phase === 'sat' ? -1 : 1) || a.date.localeCompare(b.date));
+}
+
+/** The patrols whose reminders someone gets: a CP's own; a chief only those he is put in charge of. */
+function reminderPatrols_(r) {
+  return r.patrols ? String(r.patrols).split(',').filter(Boolean) : [];
+}
+
+const DAY_NAMES_ = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTH_NAMES_ = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function shortDate_(iso) {
+  return DAY_NAMES_[weekday_(iso)] + ' ' + Number(iso.slice(8, 10)) + ' ' + MONTH_NAMES_[Number(iso.slice(5, 7)) - 1];
+}
+
+/** One notification for everything: { title, body }. */
+function reminderText_(tasks) {
+  if (!tasks.length) return { title: 'HP App', body: 'Everything is filled. Thank you!' };
+  const scouts = (n) => n + (n === 1 ? ' scout' : ' scouts');
+  const line = (t) => {
+    const what = t.kind === 'event' ? t.title + ': ' : '';
+    return t.phase === 'sat'
+      ? what + 'who came' + (t.kind === 'event' ? '' : ' on ' + shortDate_(t.date)) + ' (' + scouts(t.missing) + ')'
+      : what + 'who is coming' + (t.kind === 'event' ? ' (starts ' + shortDate_(t.date) + ')' : ' on ' + shortDate_(t.date)) + ' (' + scouts(t.missing) + ')';
+  };
+  if (tasks.length === 1) {
+    const t = tasks[0];
+    const title = t.phase === 'sat'
+      ? (t.kind === 'event' ? t.title + ': who came?' : 'Who came on ' + shortDate_(t.date) + '?')
+      : (t.kind === 'event' ? t.title + ': who is coming?' : 'Who is coming on ' + shortDate_(t.date) + '?');
+    return { title: title, body: scouts(t.missing) + ' not filled yet. Tap to fill.' };
+  }
+  return {
+    title: tasks.length + ' things to fill',
+    body: tasks.map(t => '• ' + line(t).charAt(0).toUpperCase() + line(t).slice(1)).join('\n'),
+  };
+}
+
+/** Sends ONE notification to every phone whose CP still has something to fill. */
+function sendReminders_() {
+  const today = todayIso_();
   const waiting = {};
   readTable_('reporters').forEach(r => {
     if (isSp_(r)) return;
-    const scope = scopeOf_(publicReporter_(r));
-    waiting[r.id] = members.some(m => (!scope || scope[m.patrol]) && !filled[m.id]);
+    const patrols = reminderPatrols_(r);
+    if (patrols.length && todo_(patrols, today, 3).length) waiting[r.id] = true;
   });
   const subs = readTable_('push').filter(s => waiting[s.reporterId]);
-  return { date: date, sent: pushToAll_(subs) };
+  return { date: today, sent: pushToAll_(subs) };
+}
+
+/** Asked by the phone when a notification arrives: payload { endpoint }. No names in the answer. */
+function pushText_(p) {
+  const endpoint = String(p.endpoint || '');
+  const sub = endpoint && readTable_('push').find(s => s.endpoint === endpoint);
+  if (!sub) return reminderText_([]);
+  const r = readTable_('reporters').find(x => x.id === sub.reporterId);
+  if (!r || isSp_(r)) return reminderText_([]);
+  return reminderText_(todo_(reminderPatrols_(r), todayIso_(), 3));
 }
 
 function savePush_(p, token) {
